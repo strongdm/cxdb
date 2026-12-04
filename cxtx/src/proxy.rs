@@ -871,7 +871,7 @@ struct WebsocketCapture {
     exchange_id: String,
     request_id: Option<String>,
     artifact_refs: ArtifactRefs,
-    current_state: Option<crate::provider::ExchangeState>,
+    pending_states: std::collections::VecDeque<crate::provider::ExchangeState>,
 }
 
 impl WebsocketCapture {
@@ -886,7 +886,7 @@ impl WebsocketCapture {
             exchange_id,
             request_id,
             artifact_refs,
-            current_state: None,
+            pending_states: std::collections::VecDeque::new(),
         }
     }
 
@@ -927,16 +927,14 @@ impl WebsocketCapture {
             return Vec::new();
         }
 
-        let mut turns = self.finalize_pending(session);
         let prepared = self.provider.prepare_exchange(
             session,
             self.exchange_id.clone(),
             text.as_bytes(),
             &self.artifact_refs,
         );
-        turns.extend(prepared.request_turns);
-        self.current_state = Some(prepared.state);
-        turns
+        self.pending_states.push_back(prepared.state);
+        prepared.request_turns
     }
 
     fn observe_upstream_text(
@@ -944,7 +942,7 @@ impl WebsocketCapture {
         session: &SessionRuntime,
         text: &str,
     ) -> Vec<crate::turns::TurnEnvelope> {
-        let Some(state) = self.current_state.as_mut() else {
+        let Some(state) = self.pending_states.front_mut() else {
             return Vec::new();
         };
         let Ok(payload) = serde_json::from_str::<Value>(text) else {
@@ -960,13 +958,13 @@ impl WebsocketCapture {
             raw: text.to_string(),
         });
         if event_type.as_deref() == Some("response.completed") {
-            return self.finalize_pending(session);
+            return self.finalize_front(session);
         }
         Vec::new()
     }
 
-    fn finalize_pending(&mut self, session: &SessionRuntime) -> Vec<crate::turns::TurnEnvelope> {
-        let Some(state) = self.current_state.take() else {
+    fn finalize_front(&mut self, session: &SessionRuntime) -> Vec<crate::turns::TurnEnvelope> {
+        let Some(state) = self.pending_states.pop_front() else {
             return Vec::new();
         };
         state.finalize_stream(
@@ -976,6 +974,20 @@ impl WebsocketCapture {
             &self.artifact_refs,
             None,
         )
+    }
+
+    fn finalize_pending(&mut self, session: &SessionRuntime) -> Vec<crate::turns::TurnEnvelope> {
+        let mut turns = Vec::new();
+        while let Some(state) = self.pending_states.pop_front() {
+            turns.extend(state.finalize_stream(
+                session,
+                200,
+                self.request_id.clone(),
+                &self.artifact_refs,
+                None,
+            ));
+        }
+        turns
     }
 }
 
